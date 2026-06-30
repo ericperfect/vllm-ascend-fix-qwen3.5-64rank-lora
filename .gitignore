@@ -1,0 +1,19 @@
+__pycache__/
+*.py[cod]
+
+# Local reference repos and generated scratch space.
+vllm/
+inspect_src/
+patch_gen/
+patch_work/
+scheduler_gen/
+runtime_opt_gen/
+dynamic_fusion_gen/
+
+# Local benchmark/debug outputs.
+test/
+*.log
+测试.sh
+
+# Local assets not used by the LoRA optimization build.
+1.jpg

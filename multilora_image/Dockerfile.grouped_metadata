@@ -1,0 +1,29 @@
+FROM vllm-ascend:qwen35-rank64-lora-kernel-gdn-fullgraph-v2
+
+COPY runtime_lora_multilora_vllm.patch /tmp/runtime_lora_multilora_vllm.patch
+COPY punica_npu.py /vllm-workspace/vllm-ascend/vllm_ascend/lora/punica_npu.py
+COPY torch_binding.cpp /vllm-workspace/vllm-ascend/csrc/torch_binding.cpp
+
+RUN cd /vllm-workspace/vllm/vllm && \
+    patch -p0 < /tmp/runtime_lora_multilora_vllm.patch && \
+    python3 -m py_compile /vllm-workspace/vllm/vllm/lora/layers/column_parallel_linear.py && \
+    rm /tmp/runtime_lora_multilora_vllm.patch
+
+RUN python3 -m py_compile /vllm-workspace/vllm-ascend/vllm_ascend/lora/punica_npu.py
+
+RUN source /usr/local/Ascend/ascend-toolkit/set_env.sh && \
+    cd /vllm-workspace/vllm-ascend && \
+    rm -rf build/cpp_only && mkdir -p build/cpp_only && cd build/cpp_only && \
+    cmake ../.. \
+      -DCMAKE_BUILD_TYPE=Release \
+      -DCMAKE_PREFIX_PATH=$(/usr/local/python3.12.13/bin/python3 -m pybind11 --cmakedir) \
+      -DCMAKE_INSTALL_PREFIX=/vllm-workspace/vllm-ascend/vllm_ascend \
+      -DASCEND_HOME_PATH=/usr/local/Ascend/cann-9.0.0 \
+      -DPYTHON_EXECUTABLE=/usr/local/python3.12.13/bin/python3 \
+      -DPYTHON_INCLUDE_PATH=/usr/local/python3.12.13/include/python3.12 \
+      -DTORCH_NPU_PATH=/usr/local/python3.12.13/lib/python3.12/site-packages/torch_npu \
+      -DSOC_VERSION=ascend910b1 && \
+    cmake --build . --target vllm_ascend_C -j8 && \
+    cmake --install .
+
+ENV VLLM_ASCEND_LORA_MATMUL_FASTPATH=1

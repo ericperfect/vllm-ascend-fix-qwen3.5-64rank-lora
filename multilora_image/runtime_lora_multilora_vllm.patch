@@ -1,0 +1,198 @@
+--- lora/layers/column_parallel_linear.py
++++ lora/layers/column_parallel_linear.py
+@@ -37,11 +37,34 @@
+
+     x = x.view(-1, x.shape[-1])
+     output, out_orig_shape = output.view(-1, output.shape[-1]), output.shape
++    if layer.tp_size == 1:
++        lora_b_stacked = getattr(
++            layer, "_lora_runtime_b_stacked", layer.lora_b_stacked
++        )
++        lora_output: torch.Tensor | None = layer.punica_wrapper.add_lora_linear(
++            output,
++            x,
++            layer.lora_a_stacked,
++            lora_b_stacked,
++            1.0,
++            layer.output_slices,
++            shrink_indices=getattr(
++                layer, "_lora_shrink_indices", tuple(range(layer.n_slices))
++            ),
++            add_inputs=True,
++        )
++        if not current_platform.can_update_inplace():
++            output = lora_output
++        return output.view(*out_orig_shape)
+
+     # Since communication is needed, the buffer is directly initialized as a
+     # tensor rather than a tuple of tensor.
+     local_lora_rank = layer.lora_a_stacked[0].shape[2]
+-    buffer_shape = (layer.n_slices, x.shape[0], local_lora_rank)
++    shrink_indices = getattr(
++        layer, "_lora_shrink_indices", tuple(range(layer.n_slices))
++    )
++    num_shrink_buffers = max(shrink_indices) + 1
++    buffer_shape = (num_shrink_buffers, x.shape[0], local_lora_rank)
+     # Under torch.compile, the local-rank-1 fully-sharded path can otherwise
+     # get lowered to a reinterpret view with a non-canonical layout. The
+     # Triton shrink op mutates this buffer in place and expects the standard
+@@ -54,8 +77,13 @@
+     )
+     buffers.zero_()
+
++    shrink_lora_a_stacked = tuple(
++        layer.lora_a_stacked[shrink_indices.index(i)]
++        for i in range(num_shrink_buffers)
++    )
++
+     shrunk_buffers: torch.Tensor | None = layer.punica_wrapper.add_shrink(
+-        buffers, x, layer.lora_a_stacked, 1.0
++        buffers, x, shrink_lora_a_stacked, 1.0
+     )
+
+     if not current_platform.can_update_inplace():
+@@ -63,9 +91,11 @@
+
+     buffers = tensor_model_parallel_all_gather(buffers)
+
++    expand_buffers = tuple(buffers[shrink_indices[i]] for i in range(layer.n_slices))
++
+     lora_output: torch.Tensor | None = layer.punica_wrapper.add_expand(
+         output,
+-        buffers,
++        expand_buffers,
+         layer.lora_b_stacked,
+         layer.output_slices,
+         offset_start=0,
+@@ -98,6 +128,7 @@
+         self.output_size = self.base_layer.output_size_per_partition
+         # There is only one LoRA layer
+         self.n_slices = 1
++        self._lora_shrink_indices = (0,)
+
+     def slice_lora_a(self, lora_a: torch.Tensor) -> torch.Tensor:
+         return lora_a
+@@ -201,6 +232,70 @@
+         )
+         self.n_slices = len(self.output_slices)
+         self.output_ids = (self.tp_rank,) * self.n_slices
++        self._lora_shrink_indices = tuple(range(self.n_slices))
++
++    def reset_lora(self, index: int):
++        super().reset_lora(index)
++        runtime_b_stacked = getattr(self, "_lora_runtime_b_stacked", None)
++        if runtime_b_stacked is None or runtime_b_stacked is self.lora_b_stacked:
++            return
++        for lora_b in runtime_b_stacked:
++            lora_b[index] = 0
++
++    def _rebuild_runtime_lora_b_stacked(self) -> None:
++        shrink_indices = getattr(
++            self, "_lora_shrink_indices", tuple(range(self.n_slices))
++        )
++        if len(shrink_indices) != self.n_slices:
++            raise RuntimeError(
++                "LoRA shrink_indices must match the number of output slices."
++            )
++
++        groups: list[tuple[int, int, int]] = []
++        slice_idx = 0
++        while slice_idx < self.n_slices:
++            group_start = slice_idx
++            group_size = 0
++            group_shrink_idx = shrink_indices[group_start]
++            while (
++                slice_idx < self.n_slices
++                and shrink_indices[slice_idx] == group_shrink_idx
++            ):
++                group_size += self.output_slices[slice_idx]
++                slice_idx += 1
++            groups.append((group_start, slice_idx, group_size))
++
++        if all(group_end - group_start == 1
++               for group_start, group_end, _ in groups):
++            self._lora_runtime_b_stacked = self.lora_b_stacked
++            return
++
++        max_group_size = max(group_size for _, _, group_size in groups)
++        runtime_b_stacked: list[torch.Tensor] = []
++        for source_b in self.lora_b_stacked:
++            runtime_b_stacked.append(
++                torch.zeros(
++                    source_b.shape[0],
++                    source_b.shape[1],
++                    max_group_size,
++                    source_b.shape[3],
++                    dtype=source_b.dtype,
++                    device=source_b.device,
++                )
++            )
++
++        for group_start, group_end, _ in groups:
++            offset = 0
++            target_b = runtime_b_stacked[group_start]
++            for source_idx in range(group_start, group_end):
++                source_b = self.lora_b_stacked[source_idx]
++                size = self.output_slices[source_idx]
++                target_b[:, :, offset:offset + size, :].copy_(
++                    source_b[:, :, :size, :]
++                )
++                offset += size
++
++        self._lora_runtime_b_stacked = tuple(runtime_b_stacked)
+
+     def create_lora_weights(
+         self,
+@@ -272,7 +367,9 @@
+         """
+         expanded_a: list[torch.Tensor] = []
+         expanded_b: list[torch.Tensor] = []
++        shrink_indices: list[int] = []
+         start_idx = 0
++        shrink_idx = 0
+         for a_i, b_i in zip(lora_a, lora_b):
+             # Determine which output slices this b_i covers.
+             b_rows, cu_rows, covered = b_i.shape[0], 0, 0
+@@ -293,8 +390,11 @@
+                 size = self.output_sizes[start_idx + j]
+                 expanded_b.append(b_i[start : start + size, :])
+                 expanded_a.append(a_i)
++                shrink_indices.append(shrink_idx)
+                 start += size
+             start_idx += covered
++            shrink_idx += 1
++        self._lora_shrink_indices = tuple(shrink_indices)
+         return expanded_a, expanded_b
+
+     def set_lora(
+@@ -304,6 +404,7 @@
+         lora_b: torch.Tensor | list[torch.Tensor],
+     ):
+         self.reset_lora(index)
++        self._lora_shrink_indices = tuple(range(self.n_slices))
+
+         # Expand packed adapter groups when they don't match n_slices.
+         # E.g. in_proj_qkv (covers Q+K+V) + in_proj_z as 2 groups for a
+@@ -324,6 +425,7 @@
+                 self.lora_b_stacked[i][
+                     index, 0, : lora_b_i.shape[0], : lora_b_i.shape[1]
+                 ].copy_(lora_b_i, non_blocking=True)
++        self._rebuild_runtime_lora_b_stacked()
+
+     def apply(self, x: torch.Tensor, bias: torch.Tensor | None = None) -> torch.Tensor:
+         merged_cls = maybe_get_oot_by_class(MergedColumnParallelLinear)
+@@ -707,6 +809,7 @@
+         """Override to handle single tensor weights
+         that need to be split into slices."""
+         self.reset_lora(index)
++        shared_lora_a = isinstance(lora_a, torch.Tensor)
+
+         # Handle case where checkpoint has single tensor weights
+         # lora_a shape: (rank, input_size) - same for all slices, duplicate it
+@@ -727,3 +830,6 @@
+
+         # Now call parent's set_lora which expects lists
+         super().set_lora(index, lora_a, lora_b)
++        if shared_lora_a:
++            self._lora_shrink_indices = (0,) * self.n_slices
++            self._rebuild_runtime_lora_b_stacked()
