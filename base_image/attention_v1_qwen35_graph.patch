@@ -1,0 +1,133 @@
+--- vllm_ascend/attention/attention_v1.py
++++ vllm_ascend/attention/attention_v1.py
+@@ -17,6 +17,7 @@
+ 
+ from dataclasses import dataclass
+ from enum import Enum
++import re
+ 
+ import torch
+ import torch_npu
+@@ -70,6 +71,34 @@
+ _ATTN_KEYS_BUFFER = None
+ 
+ 
++def _extract_layer_index(key: str) -> int:
++    match = re.search(r"(\d+)", key)
++    return int(match.group(1)) if match else 0
++
++
++def _select_graph_attn_keys(
++    attn_metadata: dict,
++    required_attrs: tuple[str, ...],
++    graph_attn_count: int | None = None,
++) -> list[str]:
++    keys = [
++        key for key, metadata in attn_metadata.items()
++        if all(hasattr(metadata, attr) for attr in required_attrs)
++    ]
++    keys.sort(key=_extract_layer_index)
++    if graph_attn_count is not None:
++        if not keys:
++            raise RuntimeError(
++                f"No graph attention metadata entries found with attrs "
++                f"{required_attrs}; expected {graph_attn_count} entries."
++            )
++        if len(keys) < graph_attn_count:
++            repeat = (graph_attn_count + len(keys) - 1) // len(keys)
++            keys = (keys * repeat)
++        keys = keys[:graph_attn_count]
++    return keys
++
++
+ @register_backend(AttentionBackendEnum.CUSTOM, "ASCEND")
+ class AscendAttentionBackend(AttentionBackend):
+     accept_output_buffer: bool = True
+@@ -414,11 +443,18 @@
+                     graph_params = get_draft_graph_prefill_params()
+                 else:
+                     graph_params = get_draft_graph_params()
++                attn_metadata = draft_attn_metadatas[0]
+             else:
+                 graph_params = get_graph_params()
++                attn_metadata = forward_context.attn_metadata
++            attn_keys = _select_graph_attn_keys(
++                attn_metadata,
++                ("seq_lens",),
++                len(graph_params.attn_params[num_tokens]),
++            )
+             with torch.npu.stream(update_stream):
+                 for key, param, handle, event in zip(
+-                    forward_context.attn_metadata,
++                    attn_keys,
+                     graph_params.attn_params[num_tokens],
+                     graph_params.handles[num_tokens],
+                     graph_params.events[num_tokens],
+@@ -434,7 +470,7 @@
+                         seq_lens,
+                         output,
+                     ) = param
+-                    seq_lens = forward_context.attn_metadata[key].seq_lens
++                    seq_lens = attn_metadata[key].seq_lens
+ 
+                     workspace = torch_npu._npu_paged_attention_get_workspace(
+                         query=query,
+@@ -467,11 +503,18 @@
+             if _EXTRA_CTX.is_draft_model:
+                 graph_params = get_draft_graph_params()
+                 attn_metadata = draft_attn_metadatas
+-                attn_keys = list(attn_metadata[0].keys())
++                attn_keys = _select_graph_attn_keys(
++                    attn_metadata[0],
++                    ("seq_lens_list", "actual_seq_lengths_q"),
++                )
+             else:
+                 graph_params = get_graph_params()
+                 attn_metadata = forward_context.attn_metadata
+-                attn_keys = list(attn_metadata.keys())
++                attn_keys = _select_graph_attn_keys(
++                    attn_metadata,
++                    ("seq_lens_list", "actual_seq_lengths_q"),
++                    len(graph_params.attn_params[num_tokens]),
++                )
+             # For Qwen3-next, since the kv_cache_config has already categorized
+             # linear_attn and self_attn, the attn_metadata is first arranged with
+             # self_attn followed by linear_attn. Therefore, using zip directly
+@@ -549,26 +592,25 @@
+                 else:
+                     graph_params = get_draft_graph_params()
+                 attn_metadata = draft_attn_metadatas
+-                attn_keys = list(attn_metadata[0].keys())
++                attn_keys = _select_graph_attn_keys(
++                    attn_metadata[0],
++                    ("seq_lens_list", "actual_seq_lengths_q"),
++                )
+             else:
+                 graph_params = get_graph_params()
+                 attn_metadata = forward_context.attn_metadata
+-                attn_keys = list(attn_metadata.keys())
++                attn_keys_length = len(graph_params.attn_params[num_tokens])
++                attn_keys = _select_graph_attn_keys(
++                    attn_metadata,
++                    ("seq_lens_list", "actual_seq_lengths_q"),
++                    attn_keys_length,
++                )
+                 # In some speculative methods (such as DFlash), the order of attn_keys in the Target model
+                 # will be disrupted instead of increasing by layer index, so need regular expressions to
+                 # reorder the attn_keys and stor the results in _ATTN_KEYS_BUFFER.
+-                attn_keys_length = len(graph_params.attn_params[num_tokens])
+                 global _ATTN_KEYS_BUFFER
+                 if _ATTN_KEYS_BUFFER is None:
+-                    import regex as re
+-
+-                    def extract_layer_index(key: str) -> int:
+-                        match = re.search(r"(\d+)", key)
+-                        return int(match.group(1)) if match else 0
+-
+-                    attn_keys_tmp = attn_keys[:attn_keys_length]
+-                    attn_keys_tmp.sort(key=extract_layer_index)
+-                    _ATTN_KEYS_BUFFER = attn_keys_tmp
++                    _ATTN_KEYS_BUFFER = attn_keys[:attn_keys_length]
+                 attn_keys[:attn_keys_length] = _ATTN_KEYS_BUFFER
+             # For Qwen3-next, since the kv_cache_config has already categorized
+             # linear_attn and self_attn, the attn_metadata is first arranged with

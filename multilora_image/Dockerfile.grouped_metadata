@@ -1,4 +1,5 @@
-FROM vllm-ascend:qwen35-rank64-lora-kernel-gdn-fullgraph-v2
+ARG BASE_IMAGE=vllm-ascend:qwen35-rank64-lora-kernel-gdn-fullgraph-v2
+FROM ${BASE_IMAGE}
 
 COPY runtime_lora_multilora_vllm.patch /tmp/runtime_lora_multilora_vllm.patch
 COPY punica_npu.py /vllm-workspace/vllm-ascend/vllm_ascend/lora/punica_npu.py

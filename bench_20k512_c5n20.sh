@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-CONTAINER_NAME="${CONTAINER_NAME:-llm_server_qwen3_5_4b_wyz_multilora_matmul}"
+CONTAINER_NAME="${CONTAINER_NAME:-llm_server_qwen3_5_4b_wyz_multilora}"
 MODEL="${MODEL:-sszt}"
 RESULT_ROOT="${RESULT_ROOT:-/logs/bench_20k512_c5n20_grouped_metadata}"
 RESULT_SUBDIR="${RESULT_SUBDIR:-test}"

@@ -121,8 +121,13 @@ void enqueue_device_print(std::unique_ptr<DevicePrintPayload> payload,
 at::Tensor select_single_lora_weight(const at::Tensor& weight,
                                      const at::Tensor& lora_indices)
 {
+    at::Tensor index = lora_indices.narrow(0, 0, 1);
+    at::Tensor valid_index =
+        at::logical_and(index.ge(0), index.lt(weight.size(0)));
+    at::Tensor safe_index =
+        at::where(valid_index, index, at::zeros_like(index));
     at::Tensor selected =
-        at::index_select(weight, 0, lora_indices.narrow(0, 0, 1)).squeeze(0);
+        at::index_select(weight, 0, safe_index).squeeze(0);
     if (selected.dim() == 3 && selected.size(0) == 1) {
         selected = selected.squeeze(0);
     }
@@ -132,8 +137,10 @@ at::Tensor select_single_lora_weight(const at::Tensor& weight,
 at::Tensor select_batched_lora_weight(const at::Tensor& weight,
                                       const at::Tensor& indices)
 {
+    at::Tensor valid_indices =
+        at::logical_and(indices.ge(0), indices.lt(weight.size(0)));
     at::Tensor safe_indices = at::where(
-        indices.ge(0), indices, at::zeros_like(indices));
+        valid_indices, indices, at::zeros_like(indices));
     at::Tensor selected = at::index_select(weight, 0, safe_indices);
     if (selected.dim() == 4 && selected.size(1) == 1) {
         selected = selected.squeeze(1);
@@ -142,9 +149,12 @@ at::Tensor select_batched_lora_weight(const at::Tensor& weight,
 }
 
 at::Tensor valid_lora_mask(const at::Tensor& indices,
+                           int64_t num_loras,
                            at::ScalarType scalar_type)
 {
-    return indices.ge(0).to(scalar_type).unsqueeze(1);
+    return at::logical_and(indices.ge(0), indices.lt(num_loras))
+        .to(scalar_type)
+        .unsqueeze(1);
 }
 
 void bgmv_shrink_batched_matmul(at::Tensor& x, at::Tensor& weight,
@@ -166,7 +176,8 @@ void bgmv_shrink_batched_matmul(at::Tensor& x, at::Tensor& weight,
     if (scale != 1.0) {
         result = result.mul(scale);
     }
-    result = result.mul(valid_lora_mask(indices, result.scalar_type()));
+    result = result.mul(
+        valid_lora_mask(indices, weight.size(0), result.scalar_type()));
     y.copy_(result);
 }
 
@@ -187,7 +198,8 @@ at::Tensor bgmv_expand_batched_matmul(at::Tensor& x, at::Tensor& weight,
     at::Tensor result =
         at::bmm(x_for_matmul.unsqueeze(1), selected.transpose(1, 2))
             .squeeze(1);
-    result = result.mul(valid_lora_mask(indices, result.scalar_type()));
+    result = result.mul(
+        valid_lora_mask(indices, weight.size(0), result.scalar_type()));
     y.narrow(1, slice_offset, slice_size).add_(result);
     return y;
 }
@@ -208,6 +220,8 @@ void sgmv_shrink_single_lora_matmul(at::Tensor& x, at::Tensor& weight,
     if (scale != 1.0) {
         result = result.mul(scale);
     }
+    result = result.mul(valid_lora_mask(
+        lora_indices.narrow(0, 0, 1), weight.size(0), result.scalar_type()));
     y.copy_(result);
 }
 
@@ -227,6 +241,8 @@ at::Tensor sgmv_expand_single_lora_matmul(at::Tensor& x, at::Tensor& weight,
         selected = selected.to(y.scalar_type());
     }
     at::Tensor result = at::mm(x_for_matmul, selected.transpose(0, 1));
+    result = result.mul(valid_lora_mask(
+        lora_indices.narrow(0, 0, 1), weight.size(0), result.scalar_type()));
     y.narrow(1, slice_offset, slice_size).add_(result);
     return y;
 }
@@ -953,6 +969,105 @@ void lora_linear_matmul_mixed(at::Tensor& y,
     }
 }
 
+void lora_linear_matmul_per_token(at::Tensor& y,
+                                  const at::Tensor& x,
+                                  const at::TensorList& lora_a_stacked,
+                                  const at::TensorList& lora_b_stacked,
+                                  const at::Tensor& token_lora_indices,
+                                  const std::vector<int64_t>& output_slices,
+                                  const std::vector<int64_t>& shrink_indices,
+                                  double scale,
+                                  bool add_inputs)
+{
+    const int64_t num_tokens = x.size(0);
+    TORCH_CHECK(token_lora_indices.size(0) >= num_tokens,
+                "token_lora_indices is shorter than x");
+    if (!add_inputs) {
+        y.zero_();
+    }
+
+    std::vector<at::Tensor> shrink_buffers;
+    int64_t num_shrink_buffers = 0;
+    for (int64_t idx : shrink_indices) {
+        num_shrink_buffers = std::max(num_shrink_buffers, idx + 1);
+    }
+    shrink_buffers.resize(num_shrink_buffers);
+
+    for (size_t slice_idx = 0; slice_idx < shrink_indices.size(); ++slice_idx) {
+        const int64_t shrink_idx = shrink_indices[slice_idx];
+        if (shrink_buffers[shrink_idx].defined()) {
+            continue;
+        }
+        at::Tensor selected =
+            select_batched_lora_weight(lora_a_stacked[slice_idx],
+                                       token_lora_indices);
+        at::Tensor x_for_matmul = x;
+        if (x_for_matmul.scalar_type() != selected.scalar_type()) {
+            x_for_matmul = x_for_matmul.to(selected.scalar_type());
+        }
+        at::Tensor shrink =
+            at::bmm(x_for_matmul.unsqueeze(1), selected.transpose(1, 2))
+                .squeeze(1);
+        if (scale != 1.0) {
+            shrink = shrink.mul(scale);
+        }
+        shrink = shrink.mul(valid_lora_mask(
+            token_lora_indices,
+            lora_a_stacked[slice_idx].size(0),
+            shrink.scalar_type()));
+        shrink_buffers[shrink_idx] = shrink;
+    }
+
+    int64_t offset = 0;
+    size_t slice_idx = 0;
+    while (slice_idx < output_slices.size()) {
+        const size_t group_start = slice_idx;
+        const int64_t group_shrink_idx = shrink_indices[group_start];
+        const int64_t group_offset = offset;
+        int64_t group_size = 0;
+
+        while (slice_idx < output_slices.size() &&
+               shrink_indices[slice_idx] == group_shrink_idx) {
+            const int64_t slice_size = output_slices[slice_idx];
+            group_size += slice_size;
+            offset += slice_size;
+            ++slice_idx;
+        }
+
+        at::Tensor shrink = shrink_buffers[group_shrink_idx];
+        at::Tensor safe_indices = at::where(
+            at::logical_and(token_lora_indices.ge(0),
+                            token_lora_indices.lt(lora_b_stacked[group_start].size(0))),
+            token_lora_indices,
+            at::zeros_like(token_lora_indices));
+        at::Tensor selected_b =
+            at::index_select(lora_b_stacked[group_start], 0, safe_indices);
+        if (selected_b.dim() == 4 && selected_b.size(1) == 1) {
+            selected_b = selected_b.squeeze(1);
+        }
+        selected_b = selected_b.narrow(1, 0, group_size);
+        if (shrink.scalar_type() != selected_b.scalar_type()) {
+            shrink = shrink.to(selected_b.scalar_type());
+        }
+        at::Tensor delta =
+            at::bmm(shrink.unsqueeze(1), selected_b.transpose(1, 2))
+                .squeeze(1);
+        delta = delta.mul(valid_lora_mask(
+            token_lora_indices,
+            lora_b_stacked[group_start].size(0),
+            delta.scalar_type()));
+        if (delta.scalar_type() != y.scalar_type()) {
+            delta = delta.to(y.scalar_type());
+        }
+        at::Tensor y_slice = y.narrow(1, group_offset, group_size);
+        if (add_inputs) {
+            y_slice.add_(delta);
+        } else {
+            y_slice.copy_(delta);
+        }
+    }
+}
+
 void lora_linear_matmul(at::Tensor& y,
                         const at::Tensor& x,
                         const at::TensorList& lora_a_stacked,
@@ -982,10 +1097,38 @@ void lora_linear_matmul(at::Tensor& y,
 
     const int64_t single_lora_index =
         single_lora_index_tensor.contiguous().data_ptr<int64_t>()[0];
+    const int64_t num_active_loras =
+        num_active_loras_tensor.contiguous().data_ptr<int64_t>()[0];
     if (single_lora_index == -2) {
         if (!add_inputs) {
             y.zero_();
         }
+        return;
+    }
+    if (num_active_loras == -1) {
+        if (single_lora_index >= 0) {
+            lora_linear_matmul_single(
+                y,
+                x,
+                lora_a_stacked,
+                lora_b_stacked,
+                output_slices,
+                shrink_indices,
+                single_lora_index,
+                scale,
+                add_inputs);
+            return;
+        }
+        lora_linear_matmul_per_token(
+            y,
+            x,
+            lora_a_stacked,
+            lora_b_stacked,
+            token_lora_indices,
+            output_slices,
+            shrink_indices,
+            scale,
+            add_inputs);
         return;
     }
     if (single_lora_index >= 0) {

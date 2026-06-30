@@ -8,6 +8,30 @@
 vllm-ascend:qwen35-rank64-lora-grouped-metadata
 ```
 
+本次验证用的构建 tag：
+
+```bash
+vllm-ascend:qwen35-rank64-lora-grouped-metadata-fix6
+```
+
+验证通过后可直接把该镜像 retag 为最终镜像名：
+
+```bash
+docker tag \
+  vllm-ascend:qwen35-rank64-lora-grouped-metadata-fix6 \
+  vllm-ascend:qwen35-rank64-lora-grouped-metadata
+```
+
+整理代码后已重新构建最终镜像，并用默认最终 tag 做过启动和 `测试.sh` 冒烟：
+
+```text
+final image id: 8abb9a743f63
+container: llm_server_qwen3_5_4b_wyz_multilora_final
+port: 8388
+models: qwen3.5 / sszt / sfz
+测试.sh: HTTP 200, finish_reason=stop, bang_count=0
+```
+
 当前最终镜像基于历史修复层：
 
 ```bash
@@ -78,6 +102,8 @@ vllm-ascend:qwen35-rank64-lora-kernel-gdn-fullgraph-v2
 - `runtime_lora_multilora_vllm.patch` 中恢复 `_rebuild_runtime_lora_b_stacked()`。
 - `set_lora()` 和 shared-A 的 variable slice 场景都会重建 runtime B。
 - `reset_lora()` 会同步清理 runtime B buffer。
+- decode 阶段不再使用 CPU grouped metadata；`FULL_DECODE_ONLY` 图回放下只走单 LoRA sentinel 或 per-token fallback，避免不同 LoRA 并发时复用过期 host metadata 触发 ACL stream 错误。
+- metadata 使用 `token_lora_indices` 中的 LoRA slot，而不是 adapter id，避免多 LoRA 请求下 slot/id 混淆。
 
 已验证同一 `测试.sh` prompt，`sszt` 短输出为正常 JSON，`bang_count=0`。
 
@@ -87,6 +113,10 @@ vllm-ascend:qwen35-rank64-lora-kernel-gdn-fullgraph-v2
 run_docker.sh
 deploy.sh
 bench_20k512_c5n20.sh
+build_all.sh
+base_image/Dockerfile.rank64_qwen35_base
+base_image/attention_v1_qwen35_graph.patch
+base_image/torch_binding_rank64_expand.patch
 multilora_image/Dockerfile.grouped_metadata
 multilora_image/runtime_lora_multilora_vllm.patch
 multilora_image/punica_npu.py
@@ -101,8 +131,25 @@ multilora_image/torch_binding.cpp
 
 ## 构建
 
+从原始 vLLM Ascend 0.21 镜像到最终镜像可以直接通过仓库重建：
+
+```bash
+./build_all.sh
+```
+
+默认等价于：
+
+```bash
+ORIGIN_IMAGE=quay.io/ascend/vllm-ascend:v0.21.0rc1-openeuler
+BASE_IMAGE=vllm-ascend:qwen35-rank64-lora-kernel-gdn-fullgraph-v2
+FINAL_IMAGE=vllm-ascend:qwen35-rank64-lora-grouped-metadata
+```
+
+只重建最终层：
+
 ```bash
 docker build \
+  --build-arg BASE_IMAGE=vllm-ascend:qwen35-rank64-lora-kernel-gdn-fullgraph-v2 \
   -f multilora_image/Dockerfile.grouped_metadata \
   -t vllm-ascend:qwen35-rank64-lora-grouped-metadata \
   multilora_image
@@ -120,6 +167,12 @@ docker image ls vllm-ascend:qwen35-rank64-lora-grouped-metadata
 
 ```bash
 ./run_docker.sh
+```
+
+默认容器名：
+
+```bash
+llm_server_qwen3_5_4b_wyz_multilora
 ```
 
 可覆盖：
@@ -189,6 +242,16 @@ bang_count: 0
 输出内容: 正常 JSON 抽取结果
 ```
 
+多 LoRA 并发验证：
+
+```text
+容器: llm_server_qwen3_5_4b_wyz_multilora_fix6
+镜像: vllm-ascend:qwen35-rank64-lora-grouped-metadata-fix6
+LoRA: sszt=/output/sszt sfz=/output/sfz
+短请求混合并发: sszt/sfz 交替 10 个请求，max_workers=5
+结果: 10/10 HTTP 200，无 EngineCore 500，无 ACL stream 错误
+```
+
 ## 压测
 
 LoRA 模型：
@@ -218,14 +281,14 @@ stream: false
 ignore_eos: true
 ```
 
-最新重建后的验证记录：
+最新验证记录，NPU2，`fix6`，同参数：
 
 | 模型 | 轮次 | 成功请求 | Output tok/s | Peak output tok/s | Mean TTFT |
 | --- | --- | ---: | ---: | ---: | ---: |
-| sszt LoRA | correctness 短输出 | 1/1 | - | - | - |
-| sszt LoRA | warmup_fixed | 20/20 | 51.49 | 135.00 | 14754 ms |
-| sszt LoRA | hot_fixed | 20/20 | 64.57 | 140.00 | 7517 ms |
-| qwen3.5 基模型 | base_fixed | 20/20 | 71.35 | 150.00 | 6996 ms |
+| sszt LoRA | `测试.sh` 业务 prompt | 1/1 | - | - | - |
+| sszt LoRA | r1 warmup | 20/20 | 49.55 | 115.00 | 12597 ms |
+| sszt LoRA | r2 hot | 20/20 | 60.25 | 115.00 | 7532 ms |
+| sszt LoRA | r3 hot | 20/20 | 61.10 | 115.00 | 7201 ms |
 
 历史热态记录，NPU5，同参数：
 

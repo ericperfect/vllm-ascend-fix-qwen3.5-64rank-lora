@@ -1,0 +1,34 @@
+--- csrc/torch_binding.cpp
++++ csrc/torch_binding.cpp
+@@ -469,7 +469,14 @@
+     TORCH_CHECK(indices.dim() == 1, "indices should be [batch_size]");
+     TORCH_CHECK(x.size(0) == y.size(0) && x.size(0) == indices.size(0),
+                 "the first dimension of x, y, indices should be same");
+-    TORCH_CHECK(x.size(1) <= slice_size, "hidden in should be smaller than hidden out");
++    const int64_t weight_hidden_out_dim = weight.dim() == 4 ? 2 : 1;
++    const int64_t weight_hidden_in_dim = weight.dim() == 4 ? 3 : 2;
++    TORCH_CHECK(x.size(1) == weight.size(weight_hidden_in_dim),
++                "x hidden in should match weight hidden in");
++    TORCH_CHECK(slice_size <= weight.size(weight_hidden_out_dim),
++                "slice_size should be no larger than weight hidden out");
++    TORCH_CHECK(x.size(1) <= slice_size || (x.size(1) == 64 && (x.size(1) * slice_size) % 64 == 0),
++                "hidden in should be smaller than hidden out unless using a rank64 aligned slice");
+     TORCH_CHECK(slice_offset >= 0, "slice offset should be no smaller than 0");
+     TORCH_CHECK((slice_size + slice_offset) <= y.size(1),
+                 "slice_size + slice_offset should be smaller than the second dimension of y")
+@@ -554,7 +561,14 @@
+     TORCH_CHECK(weight.dim() == 3 || weight.dim() == 4,
+                 "weight should be [num_loras, hidden_out, hidden_in] or [num_loras, 1, hidden_out, hidden_in]");
+     TORCH_CHECK(y.dim() == 2, "y should be [batch_size, hidden_out]");
+-    TORCH_CHECK(x.size(1) <= slice_size, "hidden in should be smaller than hidden out");
++    const int64_t weight_hidden_out_dim = weight.dim() == 4 ? 2 : 1;
++    const int64_t weight_hidden_in_dim = weight.dim() == 4 ? 3 : 2;
++    TORCH_CHECK(x.size(1) == weight.size(weight_hidden_in_dim),
++                "x hidden in should match weight hidden in");
++    TORCH_CHECK(slice_size <= weight.size(weight_hidden_out_dim),
++                "slice_size should be no larger than weight hidden out");
++    TORCH_CHECK(x.size(1) <= slice_size || (x.size(1) == 64 && (x.size(1) * slice_size) % 64 == 0),
++                "hidden in should be smaller than hidden out unless using a rank64 aligned slice");
+     TORCH_CHECK(slice_offset >= 0, "slice offset should be no smaller than 0");
+     TORCH_CHECK((slice_size + slice_offset) <= y.size(1),
+                 "slice_size + slice_offset should be smaller than the second dimension of y")

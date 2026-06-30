@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-CONTAINER_NAME="${CONTAINER_NAME:-llm_server_qwen3_5_4b_wyz_multilora_matmul}"
+CONTAINER_NAME="${CONTAINER_NAME:-llm_server_qwen3_5_4b_wyz_multilora}"
 IMAGE="${IMAGE:-vllm-ascend:qwen35-rank64-lora-grouped-metadata}"
 NPU_ID="${NPU_ID:-5}"
 HOST_PORT="${HOST_PORT:-8380}"
+LORA_MODULES="${LORA_MODULES:-sszt=/output/sszt}"
 
 docker rm -f "${CONTAINER_NAME}" >/dev/null 2>&1 || true
 
@@ -28,6 +29,7 @@ docker run -d --name "${CONTAINER_NAME}" \
   -v /home/xuheng/llm_server/logs/log_config_35b.json:/log_config.json \
   -e ASCEND_RT_VISIBLE_DEVICES="${NPU_ID}" \
   -e VLLM_ASCEND_LORA_MATMUL_FASTPATH=1 \
+  -e LORA_MODULES="${LORA_MODULES}" \
   -p "${HOST_PORT}:8117" \
   --entrypoint bash \
   "${IMAGE}" \

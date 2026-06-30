@@ -1,0 +1,26 @@
+ARG ORIGIN_IMAGE=quay.io/ascend/vllm-ascend:v0.21.0rc1-openeuler
+FROM ${ORIGIN_IMAGE}
+
+COPY attention_v1_qwen35_graph.patch /tmp/attention_v1_qwen35_graph.patch
+COPY torch_binding_rank64_expand.patch /tmp/torch_binding_rank64_expand.patch
+
+RUN cd /vllm-workspace/vllm-ascend && \
+    patch -p0 < /tmp/attention_v1_qwen35_graph.patch && \
+    patch -p0 < /tmp/torch_binding_rank64_expand.patch && \
+    python3 -m py_compile /vllm-workspace/vllm-ascend/vllm_ascend/attention/attention_v1.py && \
+    rm /tmp/attention_v1_qwen35_graph.patch /tmp/torch_binding_rank64_expand.patch
+
+RUN source /usr/local/Ascend/ascend-toolkit/set_env.sh && \
+    cd /vllm-workspace/vllm-ascend && \
+    rm -rf build/cpp_only && mkdir -p build/cpp_only && cd build/cpp_only && \
+    cmake ../.. \
+      -DCMAKE_BUILD_TYPE=Release \
+      -DCMAKE_PREFIX_PATH=$(/usr/local/python3.12.13/bin/python3 -m pybind11 --cmakedir) \
+      -DCMAKE_INSTALL_PREFIX=/vllm-workspace/vllm-ascend/vllm_ascend \
+      -DASCEND_HOME_PATH=/usr/local/Ascend/cann-9.0.0 \
+      -DPYTHON_EXECUTABLE=/usr/local/python3.12.13/bin/python3 \
+      -DPYTHON_INCLUDE_PATH=/usr/local/python3.12.13/include/python3.12 \
+      -DTORCH_NPU_PATH=/usr/local/python3.12.13/lib/python3.12/site-packages/torch_npu \
+      -DSOC_VERSION=ascend910b1 && \
+    cmake --build . --target vllm_ascend_C -j8 && \
+    cmake --install .

@@ -70,6 +70,8 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         self._num_active_loras_tensor = torch.tensor(
             [0], dtype=torch.long, device="cpu"
         )
+        self._mapped_token_count = 0
+        self._mapped_request_count = 0
 
     def update_metadata(
         self,
@@ -88,31 +90,49 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         )
 
         self._single_lora_index_tensor.fill_(-2)
+        self._num_active_loras_tensor.fill_(0)
+        self._mapped_token_count = 0
+        self._mapped_request_count = 0
         if not self._enable_lora_matmul_fastpath:
             return
 
+        token_lora_indices = self.token_lora_indices
+        self._mapped_token_count = token_lora_indices.size(0)
+        self._mapped_request_count = len(mapping.prompt_mapping)
+        padding_limit = min(
+            self._token_lora_indices.size(0), self._mapped_token_count + 64
+        )
+        if padding_limit > self._mapped_token_count:
+            self._token_lora_indices[
+                self._mapped_token_count : padding_limit
+            ].fill_(-1)
+
+        token_lora_indices_cpu = token_lora_indices.detach().cpu().tolist()
+
         active_positions_by_index: dict[int, list[int]] = {}
         has_base_tokens = False
-        lora_id_to_index = {
-            lora_id: index
-            for index, lora_id in enumerate(lora_index_to_id)
-            if lora_id is not None
-        }
-        for token_index, lora_id in enumerate(mapping.index_mapping):
-            if lora_id <= 0:
+        for token_index, lora_index in enumerate(token_lora_indices_cpu):
+            if lora_index < 0:
                 has_base_tokens = True
                 continue
-            try:
-                lora_index = lora_id_to_index[lora_id]
-            except KeyError:
-                self._num_active_loras_tensor.fill_(0)
-                return
             active_positions_by_index.setdefault(lora_index, []).append(token_index)
 
         active_indices = sorted(active_positions_by_index)
-        self._num_active_loras_tensor.fill_(len(active_indices))
         if not active_indices:
             return
+
+        if self._mapped_token_count <= self._mapped_request_count:
+            # Decode runs under FULL_DECODE_ONLY graph capture on Ascend. Keep
+            # CPU grouped metadata out of that path; graph replay can otherwise
+            # consume stale host-side grouping and crash the NPU stream.
+            if len(active_indices) == 1 and not has_base_tokens:
+                self._single_lora_index_tensor.fill_(active_indices[0])
+            else:
+                self._single_lora_index_tensor.fill_(-1)
+            self._num_active_loras_tensor.fill_(-1)
+            return
+
+        self._num_active_loras_tensor.fill_(len(active_indices))
 
         flat_token_indices: list[int] = []
         start_locs: list[int] = [0]
@@ -405,7 +425,7 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         if shrink_indices is None:
             shrink_indices = tuple(range(len(output_slices)))
 
-        if self._enable_lora_matmul_fastpath and self.is_prefill:
+        if self._enable_lora_matmul_fastpath:
             torch.ops._C_ascend.lora_linear_matmul(
                 y,
                 x,
